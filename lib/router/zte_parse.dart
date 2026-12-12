@@ -229,3 +229,50 @@ bool looksLikeBlockPage(String link) {
 }
 
 dom.Document parseDoc(String html) => html_parser.parse(html);
+
+/// فورم الدخول في صفحة الراوتر (لو الصفحة بتطلب تسجيل دخول).
+HtmlForm? findLoginForm(String html) {
+  // لو الصفحة فيها زرار خروج يبقى احنا داخلين بالفعل، والفورم اللي فيها مش فورم دخول.
+  final lower = html.toLowerCase();
+  if (lower.contains('logout') || lower.contains('log_out') || lower.contains('signout')) {
+    return null;
+  }
+  final forms = parseForms(html);
+  for (final f in forms) {
+    if (f.fields.any((x) => x.name.toLowerCase().contains('pass'))) return f;
+  }
+  final doc = parseDoc(html);
+  final pwd = doc.querySelector('input[type=password]');
+  if (pwd == null) return null;
+  final fields = <FormField>[];
+  for (final input in doc.querySelectorAll('input')) {
+    final name = input.attributes['name'];
+    if (name == null || name.isEmpty) continue;
+    final type = (input.attributes['type'] ?? 'text').toLowerCase();
+    if (type == 'submit' || type == 'button') continue;
+    if ((type == 'checkbox' || type == 'radio') && !input.attributes.containsKey('checked')) {
+      continue;
+    }
+    fields.add(FormField(name, input.attributes['value'] ?? ''));
+  }
+  return HtmlForm('', 'post', fields);
+}
+
+/// أسماء الصفحات الداخلية في نسخ ZTE الحديثة (بتتجاب بـ ?_type=menuData&_tag=...).
+List<String> extractMenuTags(String text) {
+  final out = <String>{};
+  for (final m in RegExp(r'[A-Za-z0-9_]+(?:_lua)?\.lua').allMatches(text)) {
+    out.add(m.group(0)!);
+  }
+  for (final m in RegExp(r'_tag=([A-Za-z0-9_.]+)').allMatches(text)) {
+    out.add(m.group(1)!);
+  }
+  return out.toList();
+}
+
+/// أول جزء من الرد، عشان يتشال في تقرير التشخيص.
+String snippet(String body, [int max = 140]) {
+  final clean = body.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (clean.length <= max) return clean;
+  return '${clean.substring(0, max)}…';
+}

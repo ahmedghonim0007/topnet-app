@@ -1,7 +1,7 @@
 name: hasatelnet
 description: "توب نت — إدارة استهلاك الإنترنت في البيت."
 publish_to: 'none'
-version: 1.0.0+100
+version: 1.0.1+101
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

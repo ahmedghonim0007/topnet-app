@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:hasatelnet/theme.dart';
 
 class SectionCard extends StatelessWidget {
@@ -356,7 +357,23 @@ void showDetailsSheet(BuildContext context, String title, List<String> lines) {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(title, style: kH2),
+          Row(
+            children: [
+              Expanded(child: Text(title, style: kH2)),
+              TextButton.icon(
+                onPressed: () async {
+                  final report = '$title\n${lines.map((l) => '• $l').join('\n')}';
+                  await Clipboard.setData(ClipboardData(text: report));
+                  if (context.mounted) {
+                    showSnack(context, 'اتنسخ التقرير — ابعته زي ما هو');
+                  }
+                },
+                icon: const Icon(Icons.copy_all, size: 16, color: AppColors.cyan),
+                label: const Text('انسخ التقرير',
+                    style: TextStyle(fontFamily: 'Almarai', fontSize: 12, color: AppColors.cyan)),
+              ),
+            ],
+          ),
           const SizedBox(height: 12),
           Flexible(
             child: SingleChildScrollView(

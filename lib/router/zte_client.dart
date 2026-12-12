@@ -1,41 +1,32 @@
 // عميل راوتر ZTE ZXHN H188A (اتصالات).
 //
-// الراوتر بيحمي صفحاته بـ Digest auth (وبعض النسخ بـ Basic)، وبيقدّم قائمة
-// الأجهزة في صفحة WLAN/LAN Client Status. الصفحات مش مضمونة الأسماء من نسخة
-// لنسخة، فالعملية: نجرب مسارات معروفة، ونقرا لينكات الصفحة الرئيسية، ونحلل أي
-// جدول فيه ماك. لو معرفناش نوصل، بنرجّع رسالة فيها اللي اتجرب بالظبط.
+// الراوتر بيحمي صفحاته بجلسة دخول (فورم بيدّي كوكي) أو بـ Digest، وصفحة
+// الأجهزة (WLAN Client Status / Local Network) مش مضمونة الاسم من نسخة لنسخة.
+// فالعملية: نسجّل دخول، نقرا الصفحة الرئيسية والملفات اللي فيها، نجمع كل
+// المسارات المحتملة، ونجربها واحد واحد لحد ما نلاقي جدول فيه ماكات.
+// كل محاولة بتتسجل في lastLog عشان لو فشلنا نقدر نبعت تقرير بكل اللي اتجرب.
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:hasatelnet/models.dart';
+import 'package:hasatelnet/router/http_session.dart';
 import 'package:hasatelnet/router/parental.dart';
 import 'package:hasatelnet/router/router_api.dart';
 import 'package:hasatelnet/router/zte_parse.dart';
 import 'package:http/http.dart' as http;
 
-const Duration kRouterTimeout = Duration(seconds: 7);
+const Duration kRouterTimeout = Duration(seconds: 8);
 
-/// مسارات معروفة في راوترات ZTE. بنجربها بالترتيب.
 const List<String> kKnownDevicePages = [
   '/getpage.gch?pid=1002&nextpage=net_wlanstation_status_t.gch',
   '/getpage.gch?pid=1002&nextpage=net_lan_client_status_t.gch',
-  '/getpage.lua?pid=1002&nextpage=net_wlanstation_status_t.lua',
-  '/getpage.lua?pid=1002&nextpage=net_lan_client_status_t.lua',
   '/getpage.gch?pid=1002&nextpage=net_wlan_client_status_t.gch',
   '/getpage.gch?pid=1002&nextpage=net_host_list_t.gch',
-];
-
-/// صفحات تحكم الوالدين (Parental Controls) في راوترات ZTE.
-const List<String> kKnownParentalPages = [
-  '/getpage.gch?pid=1002&nextpage=net_parental_control_t.gch',
-  '/getpage.gch?pid=1002&nextpage=security_parental_control_t.gch',
-  '/getpage.gch?pid=1002&nextpage=net_parent_ctrl_t.gch',
-  '/getpage.lua?pid=1002&nextpage=net_parental_control_t.lua',
-  '/getpage.gch?pid=1002&nextpage=sec_parental_control_t.gch',
+  '/getpage.lua?pid=1002&nextpage=net_wlanstation_status_t.lua',
+  '/getpage.lua?pid=1002&nextpage=net_lan_client_status_t.lua',
 ];
 
 const List<String> kKnownBlockPages = [
@@ -46,221 +37,181 @@ const List<String> kKnownBlockPages = [
   '/getpage.lua?pid=1002&nextpage=net_wlan_access_t.lua',
 ];
 
-class DigestChallenge {
-  final String scheme;
-  final String realm;
-  final String nonce;
-  final String? qop;
-  final String? opaque;
-  final String? algorithm;
+const List<String> kKnownParentalPages = [
+  '/getpage.gch?pid=1002&nextpage=net_parental_control_t.gch',
+  '/getpage.gch?pid=1002&nextpage=security_parental_control_t.gch',
+  '/getpage.gch?pid=1002&nextpage=net_parent_ctrl_t.gch',
+  '/getpage.lua?pid=1002&nextpage=net_parental_control_t.lua',
+];
 
-  const DigestChallenge({
-    required this.scheme,
-    required this.realm,
-    required this.nonce,
-    this.qop,
-    this.opaque,
-    this.algorithm,
-  });
-
-  static DigestChallenge? parse(String? header) {
-    if (header == null || header.isEmpty) return null;
-    final lower = header.toLowerCase();
-    if (lower.startsWith('basic')) {
-      return const DigestChallenge(scheme: 'basic', realm: '', nonce: '');
-    }
-    if (!lower.startsWith('digest')) return null;
-    String? pick(String key) {
-      final m = RegExp('$key\\s*=\\s*"([^"]*)"', caseSensitive: false).firstMatch(header);
-      if (m != null) return m.group(1);
-      final m2 = RegExp('$key\\s*=\\s*([^,\\s]+)', caseSensitive: false).firstMatch(header);
-      return m2?.group(1);
-    }
-
-    return DigestChallenge(
-      scheme: 'digest',
-      realm: pick('realm') ?? '',
-      nonce: pick('nonce') ?? '',
-      qop: pick('qop'),
-      opaque: pick('opaque'),
-      algorithm: pick('algorithm'),
-    );
-  }
-}
-
-String digestAuthHeader({
-  required String method,
-  required String uri,
-  required String user,
-  required String pass,
-  required DigestChallenge challenge,
-  required int nc,
-  required String cnonce,
-}) {
-  final ha1 = md5.convert(utf8.encode('$user:${challenge.realm}:$pass')).toString();
-  final ha2 = md5.convert(utf8.encode('$method:$uri')).toString();
-  final ncHex = nc.toRadixString(16).padLeft(8, '0');
-  final qop = challenge.qop ?? '';
-  final String response;
-  final buf = StringBuffer('Digest username="$user", realm="${challenge.realm}", '
-      'nonce="${challenge.nonce}", uri="$uri"');
-  if (qop.contains('auth')) {
-    response = md5.convert(utf8.encode('$ha1:${challenge.nonce}:$ncHex:$cnonce:auth:$ha2')).toString();
-    buf.write(', response="$response", qop=auth, nc=$ncHex, cnonce="$cnonce"');
-  } else {
-    response = md5.convert(utf8.encode('$ha1:${challenge.nonce}:$ha2')).toString();
-    buf.write(', response="$response"');
-  }
-  if (challenge.opaque != null) buf.write(', opaque="${challenge.opaque}"');
-  if (challenge.algorithm != null) buf.write(', algorithm=${challenge.algorithm}');
-  return buf.toString();
-}
+/// أسماء صفحات (tags) معروفة في نسخ ZTE الحديثة، بتتجاب بـ ?_type=menuData&_tag=…
+const List<String> kDeviceTags = [
+  'wlan_station_status_lua.lua',
+  'lan_client_status_lua.lua',
+  'wlan_station_lua.lua',
+  'station_status_lua.lua',
+  'eth_client_status_lua.lua',
+  'accessdev_black_list_lua.lua',
+  'net_wlanstation_status_t.gch',
+];
 
 class ZteRouterClient implements RouterApi {
+  ZteRouterClient(this.config, {HttpSession? session, http.Client? client})
+      : _session = session ??
+            HttpSession(user: config.user, pass: config.pass, client: client);
+
   final RouterConfig config;
-  final http.Client _client;
+  final HttpSession _session;
   final List<String> lastLog = [];
-  DigestChallenge? _challenge;
-  int _nc = 0;
+
+  bool _loggedIn = false;
+  String? _loginMode;
+  String? _devicePage;
   List<String> _devicePages = [];
   List<String> _blockPages = [];
   List<String> _parentalPages = [];
 
-  ZteRouterClient(this.config, {http.Client? client}) : _client = client ?? http.Client();
-
   String get _base => 'http://${config.host}';
 
-  Uri _uri(String path) => Uri.parse('$_base${path.startsWith('/') ? path : '/$path'}');
-
-  String _authHeader(String method, String uri) {
-    final ch = _challenge;
-    if (ch == null) return '';
-    if (ch.scheme == 'basic') {
-      return 'Basic ${base64Encode(utf8.encode('${config.user}:${config.pass}'))}';
-    }
-    _nc++;
-    final rnd = Random();
-    final cnonce = List.generate(8, (_) => rnd.nextInt(16).toRadixString(16)).join();
-    return digestAuthHeader(
-      method: method,
-      uri: uri,
-      user: config.user,
-      pass: config.pass,
-      challenge: ch,
-      nc: _nc,
-      cnonce: cnonce,
-    );
+  String _abs(String link) {
+    final l = link.trim();
+    if (l.startsWith('http')) return l;
+    if (l.startsWith('/')) return '$_base$l';
+    return '$_base/$l';
   }
 
-  Future<http.Response> _send(String method, String path, {Map<String, String>? form}) async {
-    final uri = _uri(path);
-    final pathAndQuery = uri.hasQuery ? '${uri.path}?${uri.query}' : uri.path;
-    final headers = <String, String>{
-      'Referer': '$_base/',
-      'User-Agent': 'Mozilla/5.0 (Linux; Android 14) HasatElNet/1.0',
-      'Accept': '*/*',
-    };
-    if (_challenge != null) {
-      headers['Authorization'] = _authHeader(method, pathAndQuery);
+  String _encodePassword(String mode) {
+    switch (mode) {
+      case 'base64':
+        return base64Encode(utf8.encode(config.pass));
+      case 'sha256':
+        return sha256.convert(utf8.encode(config.pass)).toString();
+      case 'md5':
+        return md5.convert(utf8.encode(config.pass)).toString();
+      default:
+        return config.pass;
     }
-    Future<http.Response> doCall() {
-      if (method == 'POST') {
-        final h = Map<String, String>.from(headers)
-          ..['Content-Type'] = 'application/x-www-form-urlencoded';
-        return _client.post(uri, headers: h, body: form ?? const {}).timeout(kRouterTimeout);
-      }
-      return _client.get(uri, headers: headers).timeout(kRouterTimeout);
-    }
-
-    var res = await doCall();
-    if (res.statusCode == 401) {
-      final ch = DigestChallenge.parse(res.headers['www-authenticate']);
-      if (ch == null) {
-        throw RouterException('الراوتر طلب تسجيل دخول بطريقة مش مفهومة');
-      }
-      _challenge = ch;
-      _nc = 0;
-      headers['Authorization'] = _authHeader(method, pathAndQuery);
-      res = await doCall();
-    }
-    return res;
   }
 
-  Object? _tryJson(String body) {
-    final t = body.trim();
-    if (!(t.startsWith('{') || t.startsWith('['))) return null;
+  Future<bool> _tryLogin(HtmlForm form, String mode, List<String> log) async {
+    final body = <String, String>{};
+    for (final f in form.fields) {
+      final n = f.name.toLowerCase();
+      if (n.contains('pass')) {
+        body[f.name] = _encodePassword(mode);
+      } else if (n.contains('user') || n.contains('account') || n.contains('loginname')) {
+        body[f.name] = config.user;
+      } else {
+        body[f.name] = f.value;
+      }
+    }
+    final action = form.action.trim().isEmpty ? '$_base/' : _abs(form.action);
     try {
-      return jsonDecode(t);
-    } catch (_) {
-      return null;
+      final res = await _session.post(action, form: body);
+      final stillLogin = findLoginForm(res.body) != null;
+      log.add('POST $action [$mode] → ${res.statusCode}${stillLogin ? " · لسه فورم دخول" : " · دخلنا"}');
+      if (!stillLogin && res.statusCode < 400) return true;
+    } catch (e) {
+      log.add('POST $action [$mode] → خطأ: $e');
     }
+    return false;
   }
 
   @override
   Future<RouterProbe> probe() async {
-    final logList = <String>[];
+    final log = <String>[];
     try {
-      final res = await _send('GET', '/');
-      logList.add('GET / → ${res.statusCode}');
-      if (res.statusCode != 200) {
-        return RouterProbe(
-          reachable: true,
-          authed: false,
-          message: 'الراوتر رد بكود ${res.statusCode}. اتأكد من اسم المستخدم والباسورد.',
-          log: logList,
-        );
+      var res = await _session.get('$_base/');
+      log.add('GET / → ${res.statusCode} · ${res.body.length} حرف · ${_session.cookies.length} كوكي');
+      var body = res.body;
+
+      final loginForm = findLoginForm(body);
+      if (loginForm != null) {
+        log.add('فورم دخول بحقول: ${loginForm.fields.map((f) => f.name).join(", ")}');
+        for (final mode in const ['plain', 'base64', 'sha256', 'md5']) {
+          if (await _tryLogin(loginForm, mode, log)) {
+            _loggedIn = true;
+            _loginMode = mode;
+            break;
+          }
+        }
+        if (!_loggedIn) {
+          return RouterProbe(
+            reachable: true,
+            authed: false,
+            message: 'الراوتر بيرفض الدخول. اتأكد من اسم المستخدم وكلمة السر اللي على استيكر الراوتر.',
+            log: log,
+          );
+        }
+        res = await _session.get('$_base/');
+        body = res.body;
+        log.add('بعد الدخول: GET / → ${res.statusCode} · ${findLoginForm(body) == null ? "تمام" : "لسه فورم دخول"}');
+      } else {
+        _loggedIn = true;
+        log.add('مفيش فورم دخول في الصفحة الرئيسية');
       }
-      final links = findLinks(res.body);
-      _devicePages = links.where(looksLikeDevicePage).take(8).toList();
-      _blockPages = links.where(looksLikeBlockPage).take(8).toList();
-      _parentalPages = links.where(looksLikeParentalPage).take(8).toList();
-      logList.add('لقينا ${links.length} لينك، منهم ${_devicePages.length} صفحة أجهزة و${_blockPages.length} صفحة حظر');
+
+      final links = findLinks(body);
+      log.add('الصفحة الرئيسية فيها ${links.length} لينك');
+      _devicePages = <String>{
+        ...links.where(looksLikeDevicePage).map(_abs),
+        ...kKnownDevicePages.map(_abs),
+      }.toList();
+      _blockPages = <String>{
+        ...links.where(looksLikeBlockPage).map(_abs),
+        ...kKnownBlockPages.map(_abs),
+      }.toList();
+      _parentalPages = <String>{
+        ...links.where(looksLikeParentalPage).map(_abs),
+        ...kKnownParentalPages.map(_abs),
+      }.toList();
+
       return RouterProbe(
         reachable: true,
         authed: true,
-        message: 'متصل بالراوتر',
-        pages: _devicePages,
-        log: logList,
+        message: _loginMode == null
+            ? 'متصل بالراوتر'
+            : 'متصل بالراوتر (دخول: $_loginMode)',
+        pages: _devicePages.take(8).toList(),
+        log: log,
       );
     } on TimeoutException {
-      logList.add('انتهى الوقت وانا بستنى رد من ${config.host}');
+      log.add('انتهى الوقت وانا بستنى رد من ${config.host}');
       return RouterProbe(
         reachable: false,
         authed: false,
         message: 'الراوتر مش بيرد. اتأكد إنك على واي فاي البيت وإن العنوان ${config.host} صح.',
-        log: logList,
+        log: log,
       );
     } on SocketException catch (e) {
-      logList.add('شبكة: ${e.message}');
+      log.add('شبكة: ${e.message}');
       return RouterProbe(
         reachable: false,
         authed: false,
         message: 'مش قادر أوصل لـ ${config.host}. جرب تقفل بيانات الموبايل وتكون على واي فاي البيت.',
-        log: logList,
+        log: log,
       );
     } catch (e) {
-      logList.add('خطأ: $e');
+      log.add('خطأ: $e');
       return RouterProbe(
         reachable: false,
         authed: false,
         message: 'حصل خطأ وانا بجرب الراوتر: $e',
-        log: logList,
+        log: log,
       );
     }
   }
 
-  Future<Set<String>> _fetchBlockedMacs(List<String> logList) async {
+  Future<Set<String>> _fetchBlockedMacs(List<String> log) async {
     final macs = <String>{};
-    final candidates = <String>{...kKnownBlockPages, ..._blockPages};
-    for (final path in candidates) {
+    for (final url in _blockPages.take(6)) {
       try {
-        final res = await _send('GET', path);
+        final res = await _session.get(url);
         if (res.statusCode != 200) continue;
         final found = parseMacList(res.body);
         if (found.isNotEmpty) {
           macs.addAll(found);
-          if (!_blockPages.contains(path)) _blockPages = [..._blockPages, path];
-          logList.add('قائمة الحظر: $path → ${found.length} ماك');
+          log.add('قائمة الحظر $url → ${found.length} ماك');
           break;
         }
       } catch (_) {
@@ -270,178 +221,226 @@ class ZteRouterClient implements RouterApi {
     return macs;
   }
 
+  /// بيجرب صفحة واحدة ويحلل أي أجهزة فيها. بيرجع null لو مفيش.
+  Future<List<RouterDevice>?> _tryDeviceUrl(String url, List<String> log, Set<String> blocked) async {
+    try {
+      final res = await _session.get(url);
+      final parsed = parseDeviceTable(res.body, blockedMacs: blocked);
+      var list = parsed.devices;
+      if (list.isEmpty) {
+        try {
+          final json = jsonDecode(res.body);
+          list = parseDevicesFromJson(json, blockedMacs: blocked);
+        } catch (_) {}
+      }
+      final mark = list.isEmpty ? 'مفيش ماكات' : '${list.length} جهاز';
+      log.add('GET $url → ${res.statusCode} · ${res.body.length} حرف · $mark');
+      if (list.isEmpty && res.body.length < 400) {
+        log.add('   ↳ ${snippet(res.body, 100)}');
+      }
+      return list.isEmpty ? null : list;
+    } catch (e) {
+      log.add('GET $url → خطأ: $e');
+      return null;
+    }
+  }
+
+  Future<List<String>> _collectTags(List<String> log) async {
+    final tags = <String>{...kDeviceTags};
+    try {
+      final home = await _session.get('$_base/');
+      for (final link in findLinks(home.body).where((l) => l.toLowerCase().endsWith('.js')).take(4)) {
+        try {
+          final js = await _session.get(_abs(link));
+          if (js.statusCode != 200) continue;
+          final found = extractMenuTags(js.body);
+          tags.addAll(found);
+          log.add('JS ${link} → ${found.length} اسم صفحة');
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return tags.toList();
+  }
+
   @override
   Future<List<RouterDevice>> devices() async {
-    final logList = <String>[];
-    final blocked = await _fetchBlockedMacs(logList);
-    final found = <String, RouterDevice>{};
-    final candidates = <String>{..._devicePages, ...kKnownDevicePages};
-
-    Future<bool> tryPath(String path) async {
-      try {
-        final res = await _send('GET', path);
-        if (res.statusCode != 200) {
-          logList.add('$path → ${res.statusCode}');
-          return false;
-        }
-        final parsed = parseDeviceTable(res.body, blockedMacs: blocked);
-        var list = parsed.devices;
-        if (list.isEmpty) {
-          final json = _tryJson(res.body);
-          if (json != null) {
-            list = parseDevicesFromJson(json, blockedMacs: blocked);
-          }
-        }
-        if (list.isEmpty) {
-          logList.add('$path → صفحة من غير أجهزة');
-          return false;
-        }
-        for (final d in list) {
-          found[d.mac] = d;
-        }
-        logList.add('$path → ${list.length} جهاز');
-        if (!_devicePages.contains(path)) _devicePages = [..._devicePages, path];
-        return true;
-      } catch (e) {
-        logList.add('$path → خطأ: $e');
-        return false;
+    final log = <String>[];
+    if (!_loggedIn) {
+      final probeResult = await probe();
+      log.addAll(probeResult.log);
+      if (!probeResult.authed) {
+        lastLog
+          ..clear()
+          ..addAll(log);
+        throw RouterException(probeResult.message, log);
       }
     }
 
-    for (final path in candidates) {
-      if (await tryPath(path)) break;
+    final blocked = await _fetchBlockedMacs(log);
+    final found = <String, RouterDevice>{};
+
+    final candidates = <String>{
+      if (_devicePage != null) _devicePage!,
+      ..._devicePages,
+      ...kKnownDevicePages.map(_abs),
+    };
+
+    for (final url in candidates) {
+      final list = await _tryDeviceUrl(url, log, blocked);
+      if (list != null) {
+        for (final d in list) {
+          found[d.mac] = d;
+        }
+        _devicePage = url;
+        break;
+      }
     }
 
     if (found.isEmpty) {
-      // محاولة أخيرة: نقرا الصفحة الرئيسية ونمشي على أي لينك فيه جدول أجهزة.
-      try {
-        final home = await _send('GET', '/');
-        final links = findLinks(home.body).where(looksLikeDevicePage).take(8);
-        for (final l in links) {
-          if (await tryPath(l)) break;
+      // محاولة أخيرة: أسماء صفحات داخلية بنمط ?_type=menuData&_tag=…
+      final tags = await _collectTags(log);
+      for (final tag in tags) {
+        final query = '$_base/?_type=menuData&_tag=$tag';
+        final list = await _tryDeviceUrl(query, log, blocked);
+        if (list != null) {
+          for (final d in list) {
+            found[d.mac] = d;
+          }
+          _devicePage = query;
+          break;
         }
+        try {
+          final res = await _session.post('$_base/', form: {'_type': 'menuData', '_tag': tag});
+          final parsed = parseDeviceTable(res.body, blockedMacs: blocked);
+          log.add('POST / $tag → ${res.statusCode} · ${res.body.length} حرف · ${parsed.devices.isEmpty ? "مفيش ماكات" : "${parsed.devices.length} جهاز"}');
+          if (parsed.devices.isNotEmpty) {
+            for (final d in parsed.devices) {
+              found[d.mac] = d;
+            }
+            break;
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (found.isEmpty) {
+      // نحط لينكات الصفحة الرئيسية في التقرير: دي أهم حاجة عشان نعرف أسماء صفحات النسخة دي.
+      try {
+        final home = await _session.get('$_base/');
+        final all = findLinks(home.body).take(25).toList();
+        log.add('لينكات الصفحة الرئيسية (${all.length}): ${all.join(" , ")}');
       } catch (_) {}
     }
 
     lastLog
       ..clear()
-      ..addAll(logList);
+      ..addAll(log);
     if (found.isEmpty) {
       throw RouterException(
-        'وصلت للراوتر بس مش لاقي فيه قائمة الأجهزة. جرّب تفتح صفحة الراوتر وتشوف تاب Local Network.',
-        logList,
+        'وصلت للراوتر بس مش لاقي فيه قائمة الأجهزة. ابعت تقرير التشخيص عشان نظبط المسار الصح.',
+        log,
       );
     }
     return found.values.toList();
   }
 
-  @override
-  Future<BlockResult> setBlocked(String mac, bool blocked) async {
-    final logList = <String>[];
-    final m = normalizeMac(mac);
+  Future<BlockResult> _postBlockForm(String path, String mac, bool blocked, List<String> log) async {
+    final res = await _session.get(path);
+    if (res.statusCode != 200) {
+      log.add('GET $path → ${res.statusCode}');
+      return const BlockResult(requested: false, confirmed: false, message: '', log: []);
+    }
     var posted = false;
-    final candidates = <String>{..._blockPages, ...kKnownBlockPages};
-
-    for (final path in candidates) {
-      http.Response res;
+    for (final form in parseForms(res.body)) {
+      final macField = form.fieldMatching(RegExp(r'mac|identity|client', caseSensitive: false));
+      if (macField == null) continue;
+      final action = form.action.trim().isEmpty ? path : _abs(form.action);
+      final body = <String, String>{for (final f in form.fields) f.name: f.value};
+      body[macField.name] = mac;
+      for (final f in form.fields) {
+        final n = f.name.toLowerCase();
+        if (n.contains('enable') || n.contains('active') || n.contains('switch') || n.contains('status')) {
+          body[f.name] = blocked ? '1' : '0';
+        }
+      }
+      if (!body.keys.any((k) => k.toLowerCase().contains('add'))) body['Add'] = 'Add';
       try {
-        res = await _send('GET', path);
+        final res2 = await _session.post(action, form: body);
+        posted = true;
+        log.add('POST $action → ${res2.statusCode}');
       } catch (e) {
-        logList.add('$path → خطأ: $e');
-        continue;
-      }
-      if (res.statusCode != 200) {
-        logList.add('$path → ${res.statusCode}');
-        continue;
-      }
-      final forms = parseForms(res.body);
-      for (final form in forms) {
-        final macField = form.fieldMatching(RegExp(r'mac', caseSensitive: false));
-        if (macField == null) continue;
-        final action = form.action.trim().isEmpty ? path : form.action.trim();
-        final body = <String, String>{};
-        for (final f in form.fields) {
-          body[f.name] = f.value;
-        }
-        body[macField.name] = m;
-        for (final f in form.fields) {
-          final n = f.name.toLowerCase();
-          if (n.contains('enable') || n.contains('active') || n.contains('switch') || n.contains('status')) {
-            body[f.name] = blocked ? '1' : '0';
-          }
-        }
-        if (!body.keys.any((k) => k.toLowerCase().contains('add'))) {
-          body['Add'] = 'Add';
-        }
-        try {
-          final res2 = await _send('POST', action, form: body);
-          posted = true;
-          logList.add('POST $action → ${res2.statusCode}');
-        } catch (e) {
-          logList.add('POST $action → خطأ: $e');
-        }
-        if (!_blockPages.contains(path)) _blockPages = [..._blockPages, path];
+        log.add('POST $action → خطأ: $e');
       }
     }
+    return BlockResult(
+      requested: posted,
+      confirmed: false,
+      message: posted ? 'اتعملت المحاولة' : '',
+      log: const [],
+    );
+  }
 
+  @override
+  Future<BlockResult> setBlocked(String mac, bool blocked) async {
+    final log = <String>[];
+    final m = normalizeMac(mac);
+    if (!_loggedIn) await probe();
+    var posted = false;
+    for (final path in <String>{..._blockPages, ...kKnownBlockPages.map(_abs)}) {
+      try {
+        final r = await _postBlockForm(path, m, blocked, log);
+        if (r.requested) posted = true;
+      } catch (e) {
+        log.add('$path → خطأ: $e');
+      }
+    }
     if (!posted) {
       return BlockResult(
         requested: false,
         confirmed: false,
-        message: 'مش لاقي صفحة الحظر في الراوتر ده. افتح صفحة الراوتر بنفسك: Local Network ← WLAN ← WLAN Advanced ← Black List.',
-        log: logList,
+        message: 'مش لاقي صفحة الحظر في الراوتر ده. افتح صفحة الراوتر: Internet ← Security ← Parental Controls.',
+        log: log,
       );
     }
-
-    final after = await _fetchBlockedMacs(logList);
+    final after = await _fetchBlockedMacs(log);
     final confirmed = blocked ? after.contains(m) : !after.contains(m);
     return BlockResult(
       requested: true,
       confirmed: confirmed,
       message: confirmed
           ? (blocked ? 'اتحظر من الراوتر' : 'رجع للشبكة تاني')
-          : 'بعتناه للراوتر بس مش قادر أتأكد إنه اتطبق. افتح صفحة الراوتر وشوف القائمة السودا.',
-      log: logList,
+          : 'بعتناه للراوتر بس مش قادر أتأكد. افتح صفحة الراوتر وشوف القائمة.',
+      log: log,
     );
   }
 
-  /// حظر نت جهاز بجدول أيام وساعات من صفحة تحكم الوالدين.
-  /// لو الصفحة مش موجودة، بيرجع للقائمة السودا العادية.
   @override
   Future<BlockResult> setBan(BanRequest request) async {
-    final logList = <String>[];
+    final log = <String>[];
     final mac = normalizeMac(request.mac);
-    final candidates = <String>{..._parentalPages, ...kKnownParentalPages};
+    if (!_loggedIn) await probe();
     var posted = false;
 
-    for (final path in candidates) {
-      http.Response res;
+    for (final path in <String>{..._parentalPages, ...kKnownParentalPages.map(_abs)}) {
       try {
-        res = await _send('GET', path);
-      } catch (e) {
-        logList.add('$path → خطأ: $e');
-        continue;
-      }
-      if (res.statusCode != 200) {
-        logList.add('$path → ${res.statusCode}');
-        continue;
-      }
-      final forms = parseForms(res.body);
-      for (final form in forms) {
-        final macField = form.fieldMatching(RegExp(r'mac|identity|client', caseSensitive: false));
-        if (macField == null) continue;
-        final action = form.action.trim().isEmpty ? path : form.action.trim();
-        final body = buildBanBody(form, request);
-        try {
-          final res2 = await _send('POST', action, form: body);
-          posted = true;
-          logList.add('POST $action → ${res2.statusCode}');
-        } catch (e) {
-          logList.add('POST $action → خطأ: $e');
+        final res = await _session.get(path);
+        if (res.statusCode != 200) {
+          log.add('GET $path → ${res.statusCode}');
+          continue;
         }
-        if (!_parentalPages.contains(path)) _parentalPages = [..._parentalPages, path];
+        for (final form in parseForms(res.body)) {
+          final macField = form.fieldMatching(RegExp(r'mac|identity|client', caseSensitive: false));
+          if (macField == null) continue;
+          final action = form.action.trim().isEmpty ? path : _abs(form.action);
+          final body = buildBanBody(form, request);
+          final res2 = await _session.post(action, form: body);
+          posted = true;
+          log.add('POST $action → ${res2.statusCode}');
+        }
+        if (posted) break;
+      } catch (e) {
+        log.add('$path → خطأ: $e');
       }
-      if (posted) break;
     }
 
     if (!posted) {
@@ -451,20 +450,18 @@ class ZteRouterClient implements RouterApi {
         confirmed: fallback.confirmed,
         message: fallback.requested
             ? fallback.message
-            : 'مش لاقي صفحة تحكم الوالدين في الراوتر ده. جرّب الحظر العادي، أو افتح الراوتر: Internet ← Security ← Parental Controls.',
-        log: [...logList, ...fallback.log],
+            : 'مش لاقي صفحة تحكم الوالدين. جرّب الحظر العادي، أو افتح الراوتر: Internet ← Security ← Parental Controls.',
+        log: [...log, ...fallback.log],
       );
     }
 
     final macs = <String>{};
-    for (final path in candidates) {
+    for (final path in <String>{..._parentalPages, ...kKnownParentalPages.map(_abs)}) {
       try {
-        final res = await _send('GET', path);
+        final res = await _session.get(path);
         if (res.statusCode != 200) continue;
         macs.addAll(parseMacList(res.body));
-      } catch (_) {
-        continue;
-      }
+      } catch (_) {}
     }
     final confirmed = request.ban ? macs.contains(mac) : !macs.contains(mac);
     return BlockResult(
@@ -474,13 +471,11 @@ class ZteRouterClient implements RouterApi {
           ? (request.ban
               ? 'اتحظر ${request.daysLabel} · ${request.timeLabel}'
               : 'اتشال الحظر عن الجهاز')
-          : 'اتعملت المحاولة بس مش قادر أتأكد. افتح صفحة الراوتر: Internet ← Security ← Parental Controls.',
-      log: logList,
+          : 'اتعملت المحاولة بس مش قادر أتأكد. افتح الراوتر: Internet ← Security ← Parental Controls.',
+      log: log,
     );
   }
 
   @override
-  void dispose() {
-    _client.close();
-  }
+  void dispose() => _session.close();
 }

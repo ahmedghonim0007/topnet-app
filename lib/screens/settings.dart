@@ -5,6 +5,7 @@ import 'package:hasatelnet/models.dart';
 import 'package:hasatelnet/router/zte_client.dart';
 import 'package:hasatelnet/store.dart';
 import 'package:hasatelnet/theme.dart';
+import 'package:hasatelnet/version.dart';
 import 'package:hasatelnet/widgets/ui.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -63,37 +64,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     client.dispose();
     if (!mounted) return;
     setState(() => _testing = false);
-    showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        title: Text(probe.authed ? 'الاتصال تمام' : 'الاتصال مش تمام', style: kH2),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(probe.message, style: kBody),
-            if (probe.pages.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Text('صفحات لقيناها: ${probe.pages.length}', style: kMuted),
-            ],
-            if (probe.log.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              for (final line in probe.log)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Text('• $line', style: kMuted.copyWith(fontSize: 11)),
-                ),
-            ],
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('تمام', style: TextStyle(fontFamily: 'Almarai', color: AppColors.cyan)),
-          ),
-        ],
-      ),
+    showDetailsSheet(
+      context,
+      probe.authed ? 'الاتصال تمام' : 'الاتصال مش تمام',
+      [probe.message, ...probe.log],
     );
   }
 
@@ -330,7 +304,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('توب نت — الإصدار ${ltr('1.0.0')}', style: kBody),
+                    Text('توب نت — الإصدار ${ltr(kAppVersion)}', style: kBody),
                     const SizedBox(height: 6),
                     Text(
                       'تطبيق لإدارة استهلاك الإنترنت في البيت: حصة لكل واحد، متابعة المتصلين، '
